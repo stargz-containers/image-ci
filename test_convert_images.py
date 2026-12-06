@@ -94,5 +94,12 @@ class SociMirrorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "copy_soci requires copy_only"):
             Image(self.source, copy_soci=True)
 
+    def test_only_ffmpeg_opts_in_to_soci(self):
+        self.assertEqual(
+            [image.name for image in convert_images.images_to_optimize if image.copy_soci],
+            [self.source],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
