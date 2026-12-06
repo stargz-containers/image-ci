@@ -155,6 +155,42 @@ class OriginalConversionJob(ConversionJob):
     def converted_image_name(self) -> str:
         return f"{CONVERTED_IMAGES_PREFIX}/{get_image_name_without_registry(self.src_image.name)}-org"
 
+    def job_was_already_done(self) -> bool:
+        if self.src_image.copy_soci:
+            # Existing mirrors may have the image but be missing its SOCI artifacts.
+            # Recursive copy can backfill these without re-uploading existing blobs.
+            return False
+        return super().job_was_already_done()
+
+    @staticmethod
+    def discover_soci(image_name: str, distribution_spec: str) -> dict:
+        return json.loads(subprocess.check_output([
+            "oras", "discover", "--format", "json",
+            "--artifact-type", "application/vnd.amazon.soci.index.v1+json",
+            "--distribution-spec", distribution_spec, image_name,
+        ]))
+
+    def copy_with_soci(self, src_image_name: str):
+        source = self.discover_soci(src_image_name, "v1.1-referrers-api")
+        expected = {ref["digest"] for ref in source["referrers"]}
+        if not expected:
+            raise RuntimeError(f"No SOCI index found for {src_image_name}")
+
+        # Resolve the mutable source tag once. Changing the image manifest would
+        # invalidate the SOCI subject and its layer references.
+        digest = source["digest"]
+        source_repository = src_image_name.rsplit(":", 1)[0]
+        run([
+            "oras", "cp", "--recursive",
+            "--from-distribution-spec", "v1.1-referrers-api",
+            "--to-distribution-spec", "v1.1-referrers-tag",
+            f"{source_repository}@{digest}", self.converted_image_name,
+        ])
+        destination = self.discover_soci(self.converted_image_name, "v1.1-referrers-tag")
+        actual = {ref["digest"] for ref in destination["referrers"]}
+        if destination["digest"] != digest or not expected.issubset(actual):
+            raise RuntimeError(f"SOCI mirror verification failed for {self.converted_image_name}")
+
     def source_is_index(self) -> bool:
         src_image_name = get_normalized_image_name(self.src_image.name)
         manifest = json.loads(subprocess.check_output(["crane", "manifest", src_image_name]))
@@ -162,7 +198,9 @@ class OriginalConversionJob(ConversionJob):
 
     def pull_convert_and_push(self):
         src_image_name = get_normalized_image_name(self.src_image.name)
-        if self.source_is_index():
+        if self.src_image.copy_soci:
+            self.copy_with_soci(src_image_name)
+        elif self.source_is_index():
             run(
                 [
                     "crane",
